@@ -1,44 +1,33 @@
 // Protocol Buffers - Google's data interchange format
 // Copyright 2008 Google Inc.  All rights reserved.
-// https://developers.google.com/protocol-buffers/
 //
-// Redistribution and use in source and binary forms, with or without
-// modification, are permitted provided that the following conditions are
-// met:
-//
-//     * Redistributions of source code must retain the above copyright
-// notice, this list of conditions and the following disclaimer.
-//     * Redistributions in binary form must reproduce the above
-// copyright notice, this list of conditions and the following disclaimer
-// in the documentation and/or other materials provided with the
-// distribution.
-//     * Neither the name of Google Inc. nor the names of its
-// contributors may be used to endorse or promote products derived from
-// this software without specific prior written permission.
-//
-// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
-// "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
-// LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
-// A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
-// OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
-// SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
-// LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
-// DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
-// THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
-// (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
-// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file or at
+// https://developers.google.com/open-source/licenses/bsd
 
 #include "google/protobuf/arenaz_sampler.h"
 
 #include <atomic>
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <memory>
-#include <random>
 #include <utility>
 #include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/base/optimization.h"
+#include "absl/log/absl_check.h"
+#include "absl/log/log_streamer.h"
+#include "absl/random/random.h"
+#include "absl/random/seed_sequences.h"
+#include "absl/strings/str_cat.h"
+#include "absl/synchronization/mutex.h"
+#include "absl/time/clock.h"
+#include "google/protobuf/arena_allocation_policy.h"
+#include "google/protobuf/serial_arena.h"
 
 
 // Must be included last.
@@ -344,6 +333,14 @@ TEST(ThreadSafeArenazSamplerTest, Unregistration) {
   EXPECT_THAT(GetBytesAllocated(&sampler), IsEmpty());
 }
 
+// This will log the following:
+// ```
+// Tagged seed sequence (ABSL_RANDOM_SALT_OVERRIDE=fBAY_g): SEED_MT_0=XVKmv...
+// Tagged seed sequence (ABSL_RANDOM_SALT_OVERRIDE=fBAY_g): SEED_MT_1=5wvqx...
+//   ...
+// ```
+// To try to reproduce a run using the same random sequence, do this:
+//   $ export SEED_MT_0=XVKmv... SEED_MT_1=5wvqx... ... bazel test <this test>
 TEST(ThreadSafeArenazSamplerTest, MultiThreaded) {
   ThreadSafeArenazSampler sampler;
   absl::Notification stop;
@@ -351,23 +348,22 @@ TEST(ThreadSafeArenazSamplerTest, MultiThreaded) {
 
   for (int i = 0; i < 10; ++i) {
     const int64_t sampling_stride = 11 + i % 3;
-    pool.Schedule([&sampler, &stop, sampling_stride]() {
-      std::random_device rd;
-      std::mt19937 gen(rd());
-
+    pool.Schedule([i, &sampler, &stop, sampling_stride]() {
+      absl::BitGen bitgen{absl::MakeTaggedSeedSeq(
+          /*env_var=*/absl::StrCat("SEED_", test_info_->name(), "_", i).c_str(),
+          /*stream=*/absl::LogInfoStreamer().stream())};
       std::vector<ThreadSafeArenaStats*> infoz;
       while (!stop.HasBeenNotified()) {
         if (infoz.empty()) {
           infoz.push_back(sampler.Register(sampling_stride));
         }
-        switch (std::uniform_int_distribution<>(0, 1)(gen)) {
+        switch (absl::Uniform(absl::IntervalClosedClosed, bitgen, 0, 1)) {
           case 0: {
             infoz.push_back(sampler.Register(sampling_stride));
             break;
           }
           case 1: {
-            size_t p =
-                std::uniform_int_distribution<>(0, infoz.size() - 1)(gen);
+            size_t p = absl::Uniform<size_t>(bitgen, 0, infoz.size());
             ThreadSafeArenaStats* info = infoz[p];
             infoz[p] = infoz.back();
             infoz.pop_back();
@@ -375,6 +371,9 @@ TEST(ThreadSafeArenazSamplerTest, MultiThreaded) {
             sampler.Unregister(info);
             break;
           }
+          default:
+            ABSL_UNREACHABLE();
+            break;
         }
       }
     });
@@ -424,6 +423,7 @@ TEST(ThreadSafeArenazSamplerTest, InitialBlockReportsZeroUsedAndWasted) {
   for (int i = 0; i < 10; ++i) {
     char block[kSize];
     google::protobuf::Arena arena(/*initial_block=*/block, /*initial_block_size=*/kSize);
+    benchmark::DoNotOptimize(&arena);
     sampler.Iterate([&](const ThreadSafeArenaStats& h) {
       const auto& histbin =
           h.block_histogram[ThreadSafeArenaStats::FindBin(kSize)];
@@ -587,9 +587,38 @@ TEST(ThreadSafeArenazSamplerTest, SampleFirstArena) {
   EXPECT_TRUE(sampled);
   EXPECT_TRUE(unsampled);
 }
+
+TEST(ThreadSafeArenazSamplerTest, UsedAndWasted) {
+  SetThreadSafeArenazEnabled(true);
+  int32_t oldparam = ThreadSafeArenazSampleParameter();
+  SetThreadSafeArenazSampleParameter(1);
+  SetThreadSafeArenazGlobalNextSample(0);
+  auto& sampler = GlobalThreadSafeArenazSampler();
+  google::protobuf::Arena arena;
+  // Do enough small allocations to completely fill 3 first blocks.
+  // Test that they are fully used and none wasted.
+  for (int i = 0; i < 1000; ++i) {
+    Arena::Create<char>(&arena);
+  }
+  sampler.Iterate([&](const ThreadSafeArenaStats& h) {
+    for (size_t i = 0; i < 3; ++i) {
+      constexpr auto kSize =
+          google::protobuf::internal::AllocationPolicy::kDefaultStartBlockSize;
+      const auto& histbin =
+          h.block_histogram[ThreadSafeArenaStats::FindBin(kSize << i)];
+      EXPECT_EQ(histbin.bytes_allocated, kSize << i);
+      EXPECT_EQ(histbin.bytes_used,
+                (kSize << i) - google::protobuf::internal::SerialArena::kBlockHeaderSize);
+      EXPECT_EQ(histbin.bytes_wasted, 0);
+    }
+  });
+  SetThreadSafeArenazSampleParameter(oldparam);
+}
 #endif  // defined(PROTOBUF_ARENAZ_SAMPLE)
 
 }  // namespace
 }  // namespace internal
 }  // namespace protobuf
 }  // namespace google
+
+#include "google/protobuf/port_undef.inc"

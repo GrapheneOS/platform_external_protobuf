@@ -1,33 +1,13 @@
+#ifndef GOOGLE_PROTOBUF_JSON_INTERNAL_UNTYPED_MESSAGE_H__
+#define GOOGLE_PROTOBUF_JSON_INTERNAL_UNTYPED_MESSAGE_H__
+
 #include "absl/log/absl_check.h"
 // Protocol Buffers - Google's data interchange format
 // Copyright 2008 Google Inc.  All rights reserved.
-// https://developers.google.com/protocol-buffers/
 //
-// Redistribution and use in source and binary forms, with or without
-// modification, are permitted provided that the following conditions are
-// met:
-//
-//     * Redistributions of source code must retain the above copyright
-// notice, this list of conditions and the following disclaimer.
-//     * Redistributions in binary form must reproduce the above
-// copyright notice, this list of conditions and the following disclaimer
-// in the documentation and/or other materials provided with the
-// distribution.
-//     * Neither the name of Google Inc. nor the names of its
-// contributors may be used to endorse or promote products derived from
-// this software without specific prior written permission.
-//
-// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
-// "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
-// LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
-// A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
-// OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
-// SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
-// LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
-// DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
-// THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
-// (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
-// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file or at
+// https://developers.google.com/open-source/licenses/bsd
 
 #ifndef GOOGLE_PROTOBUF_UITL_UNTYPED_MESSAGE_H__
 #define GOOGLE_PROTOBUF_UITL_UNTYPED_MESSAGE_H__
@@ -35,22 +15,22 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "google/protobuf/type.pb.h"
-#include "google/protobuf/descriptor.h"
-#include "google/protobuf/dynamic_message.h"
-#include "google/protobuf/message.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/status/status.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
-#include "absl/types/optional.h"
 #include "absl/types/span.h"
-#include "absl/types/variant.h"
+#include "google/protobuf/descriptor.h"
+#include "google/protobuf/dynamic_message.h"
 #include "google/protobuf/io/coded_stream.h"
+#include "google/protobuf/message.h"
 #include "google/protobuf/util/type_resolver.h"
 #include "google/protobuf/wire_format.h"
 #include "google/protobuf/wire_format_lite.h"
@@ -169,14 +149,14 @@ class UntypedMessage final {
  public:
   // New nominal type instead of `bool` to avoid vector<bool> shenanigans.
   enum Bool : unsigned char { kTrue, kFalse };
-  using Value = absl::variant<Bool, int32_t, uint32_t, int64_t, uint64_t, float,
-                              double, std::string, UntypedMessage,
-                              //
-                              std::vector<Bool>, std::vector<int32_t>,
-                              std::vector<uint32_t>, std::vector<int64_t>,
-                              std::vector<uint64_t>, std::vector<float>,
-                              std::vector<double>, std::vector<std::string>,
-                              std::vector<UntypedMessage>>;
+  using Value = std::variant<Bool, int32_t, uint32_t, int64_t, uint64_t, float,
+                             double, std::string, UntypedMessage,
+                             //
+                             std::vector<Bool>, std::vector<int32_t>,
+                             std::vector<uint32_t>, std::vector<int64_t>,
+                             std::vector<uint64_t>, std::vector<float>,
+                             std::vector<double>, std::vector<std::string>,
+                             std::vector<UntypedMessage>>;
 
   UntypedMessage(const UntypedMessage&) = delete;
   UntypedMessage& operator=(const UntypedMessage&) = delete;
@@ -200,7 +180,7 @@ class UntypedMessage final {
       return 0;
     }
 
-    return absl::visit(SizeVisitor{}, it->second);
+    return std::visit(SizeVisitor{}, *it->second);
   }
 
   // Returns the contents of a field by number.
@@ -216,9 +196,9 @@ class UntypedMessage final {
       return {};
     }
 
-    if (auto* val = absl::get_if<T>(&it->second)) {
+    if (auto* val = std::get_if<T>(it->second.get())) {
       return absl::Span<const T>(val, 1);
-    } else if (auto* vec = absl::get_if<std::vector<T>>(&it->second)) {
+    } else if (auto* vec = std::get_if<std::vector<T>>(it->second.get())) {
       return *vec;
     } else {
       ABSL_CHECK(false) << "wrong type for UntypedMessage::Get(" << field_number
@@ -235,7 +215,7 @@ class UntypedMessage final {
   explicit UntypedMessage(const ResolverPool::Message* desc) : desc_(desc) {}
 
   absl::Status Decode(io::CodedInputStream& stream,
-                      absl::optional<int32_t> current_group = absl::nullopt);
+                      std::optional<int32_t> current_group = std::nullopt);
 
   absl::Status DecodeVarint(io::CodedInputStream& stream,
                             const ResolverPool::Field& field);
@@ -247,10 +227,14 @@ class UntypedMessage final {
                                const ResolverPool::Field& field);
 
   template <typename T>
-  absl::Status InsertField(const ResolverPool::Field& field, T value);
+  absl::Status InsertField(const ResolverPool::Field& field, T&& value);
 
   const ResolverPool::Message* desc_;
-  absl::flat_hash_map<int32_t, Value> fields_;
+  // We use std::unique_ptr here to work around a compiler error with older
+  // versions of Clang when this is built for C++20. Once we can drop support
+  // for Clang 14 and below, we should drop the extra indirection and have just
+  // Value as the value type of the map.
+  absl::flat_hash_map<int32_t, std::unique_ptr<Value>> fields_;
 };
 }  // namespace json_internal
 }  // namespace protobuf
@@ -258,3 +242,5 @@ class UntypedMessage final {
 
 #include "google/protobuf/port_undef.inc"
 #endif  // GOOGLE_PROTOBUF_UITL_UNTYPED_MESSAGE_H__
+
+#endif  // GOOGLE_PROTOBUF_JSON_INTERNAL_UNTYPED_MESSAGE_H__

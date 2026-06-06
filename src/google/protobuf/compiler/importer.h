@@ -1,32 +1,9 @@
 // Protocol Buffers - Google's data interchange format
 // Copyright 2008 Google Inc.  All rights reserved.
-// https://developers.google.com/protocol-buffers/
 //
-// Redistribution and use in source and binary forms, with or without
-// modification, are permitted provided that the following conditions are
-// met:
-//
-//     * Redistributions of source code must retain the above copyright
-// notice, this list of conditions and the following disclaimer.
-//     * Redistributions in binary form must reproduce the above
-// copyright notice, this list of conditions and the following disclaimer
-// in the documentation and/or other materials provided with the
-// distribution.
-//     * Neither the name of Google Inc. nor the names of its
-// contributors may be used to endorse or promote products derived from
-// this software without specific prior written permission.
-//
-// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
-// "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
-// LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
-// A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
-// OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
-// SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
-// LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
-// DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
-// THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
-// (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
-// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file or at
+// https://developers.google.com/open-source/licenses/bsd
 
 // Author: kenton@google.com (Kenton Varda)
 //  Based on original Protocol Buffers design by
@@ -64,7 +41,7 @@ class MultiFileErrorCollector;
 class SourceTree;
 class DiskSourceTree;
 
-// TODO(kenton):  Move all SourceTree stuff to a separate file?
+// TODO:  Move all SourceTree stuff to a separate file?
 
 // An implementation of DescriptorDatabase which loads files from a SourceTree
 // and parses them.
@@ -106,16 +83,36 @@ class PROTOBUF_EXPORT SourceTreeDescriptorDatabase : public DescriptorDatabase {
     return &validation_error_collector_;
   }
 
+  // Instructs the SourceTreeDescriptorDatabase to read extension declarations
+  // from the specified file. The message_name parameter is the name of the
+  // extendee message relative to the top level of the .proto file, without the
+  // package name. Nested messages are not supported yet.
+  //
+  // If the declaration file is not found, the database will continue without
+  // raising an error.
+  //
+  // All declarations in a single file must be part of the same extension
+  // range.
+  void AddExtensionDeclarationsFile(absl::string_view proto_file_name,
+                                    absl::string_view message_name,
+                                    absl::string_view declarations_file_name) {
+    declarations_files_[proto_file_name].emplace_back(message_name,
+                                                      declarations_file_name);
+  }
+
   // implements DescriptorDatabase -----------------------------------
-  bool FindFileByName(const std::string& filename,
+  bool FindFileByName(StringViewArg filename,
                       FileDescriptorProto* output) override;
-  bool FindFileContainingSymbol(const std::string& symbol_name,
+  bool FindFileContainingSymbol(StringViewArg symbol_name,
                                 FileDescriptorProto* output) override;
-  bool FindFileContainingExtension(const std::string& containing_type,
+  bool FindFileContainingExtension(StringViewArg containing_type,
                                    int field_number,
                                    FileDescriptorProto* output) override;
 
  private:
+  bool ReadExtensionDeclarations(absl::string_view filename,
+                                 FileDescriptorProto* output) const;
+
   class SingleFileErrorCollector;
 
   SourceTree* source_tree_;
@@ -146,6 +143,9 @@ class PROTOBUF_EXPORT SourceTreeDescriptorDatabase : public DescriptorDatabase {
   bool using_validation_error_collector_;
   SourceLocationTable source_locations_;
   ValidationErrorCollector validation_error_collector_;
+  absl::flat_hash_map<std::string,
+                      std::vector<std::pair<std::string, std::string>>>
+      declarations_files_;
 };
 
 // Simple interface for parsing .proto files.  This wraps the process
@@ -155,7 +155,7 @@ class PROTOBUF_EXPORT SourceTreeDescriptorDatabase : public DescriptorDatabase {
 // This is really just a thin wrapper around SourceTreeDescriptorDatabase.
 // You may find that SourceTreeDescriptorDatabase is more flexible.
 //
-// TODO(kenton):  I feel like this class is not well-named.
+// TODO:  I feel like this class is not well-named.
 class PROTOBUF_EXPORT Importer {
  public:
   Importer(SourceTree* source_tree, MultiFileErrorCollector* error_collector);
@@ -182,9 +182,19 @@ class PROTOBUF_EXPORT Importer {
   // contents are stored.
   inline const DescriptorPool* pool() const { return &pool_; }
 
-  void AddUnusedImportTrackFile(const std::string& file_name,
-                                bool is_error = false);
-  void ClearUnusedImportTrackFiles();
+  void AddDirectInputFile(absl::string_view file_name,
+                          bool unused_import_is_error = false);
+  void ClearDirectInputFiles();
+
+#if !defined(PROTOBUF_FUTURE_RENAME_ADD_UNUSED_IMPORT) && !defined(SWIG)
+  ABSL_DEPRECATED("Use AddDirectInputFile")
+  void AddUnusedImportTrackFile(absl::string_view file_name,
+                                bool is_error = false) {
+    AddDirectInputFile(file_name, is_error);
+  }
+  ABSL_DEPRECATED("Use AddDirectInputFile")
+  void ClearUnusedImportTrackFiles() { ClearDirectInputFiles(); }
+#endif  // !PROTOBUF_FUTURE_RENAME_ADD_UNUSED_IMPORT && !SWIG
 
 
  private:
@@ -196,7 +206,7 @@ class PROTOBUF_EXPORT Importer {
 // it reports them to a MultiFileErrorCollector.
 class PROTOBUF_EXPORT MultiFileErrorCollector {
  public:
-  MultiFileErrorCollector() {}
+  MultiFileErrorCollector() = default;
   MultiFileErrorCollector(const MultiFileErrorCollector&) = delete;
   MultiFileErrorCollector& operator=(const MultiFileErrorCollector&) = delete;
   virtual ~MultiFileErrorCollector();
@@ -204,30 +214,12 @@ class PROTOBUF_EXPORT MultiFileErrorCollector {
   // Line and column numbers are zero-based.  A line number of -1 indicates
   // an error with the entire file (e.g. "not found").
   virtual void RecordError(absl::string_view filename, int line, int column,
-                           absl::string_view message) {
-    PROTOBUF_IGNORE_DEPRECATION_START
-    AddError(std::string(filename), line, column, std::string(message));
-    PROTOBUF_IGNORE_DEPRECATION_STOP
-  }
+                           absl::string_view message)
+      = 0;
   virtual void RecordWarning(absl::string_view filename, int line, int column,
                              absl::string_view message) {
-    PROTOBUF_IGNORE_DEPRECATION_START
-    AddWarning(std::string(filename), line, column, std::string(message));
-    PROTOBUF_IGNORE_DEPRECATION_STOP
   }
 
- private:
-  // These should never be called directly, but if a legacy class overrides
-  // them they'll get routed to by the Record* methods.
-  ABSL_DEPRECATED("Use RecordError")
-  virtual void AddError(const std::string& filename, int line, int column,
-                        const std::string& message) {
-    ABSL_LOG(FATAL) << "AddError or RecordError must be implemented.";
-  }
-
-  ABSL_DEPRECATED("Use RecordWarning")
-  virtual void AddWarning(const std::string& filename, int line, int column,
-                          const std::string& message) {}
 };
 
 // Abstract interface which represents a directory tree containing proto files.
@@ -236,7 +228,7 @@ class PROTOBUF_EXPORT MultiFileErrorCollector {
 // below.
 class PROTOBUF_EXPORT SourceTree {
  public:
-  SourceTree() {}
+  SourceTree() = default;
   SourceTree(const SourceTree&) = delete;
   SourceTree& operator=(const SourceTree&) = delete;
   virtual ~SourceTree();
@@ -251,7 +243,7 @@ class PROTOBUF_EXPORT SourceTree {
   // description of the error.
   // Subclasses should implement this method and return a meaningful value for
   // better error reporting.
-  // TODO(xiaofeng): change this to a pure virtual function.
+  // TODO: change this to a pure virtual function.
   virtual std::string GetLastErrorMessage();
 };
 

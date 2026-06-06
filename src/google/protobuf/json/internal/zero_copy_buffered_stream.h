@@ -1,41 +1,17 @@
 // Protocol Buffers - Google's data interchange format
 // Copyright 2008 Google Inc.  All rights reserved.
-// https://developers.google.com/protocol-buffers/
 //
-// Redistribution and use in source and binary forms, with or without
-// modification, are permitted provided that the following conditions are
-// met:
-//
-//     * Redistributions of source code must retain the above copyright
-// notice, this list of conditions and the following disclaimer.
-//     * Redistributions in binary form must reproduce the above
-// copyright notice, this list of conditions and the following disclaimer
-// in the documentation and/or other materials provided with the
-// distribution.
-//     * Neither the name of Google Inc. nor the names of its
-// contributors may be used to endorse or promote products derived from
-// this software without specific prior written permission.
-//
-// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
-// "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
-// LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
-// A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
-// OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
-// SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
-// LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
-// DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
-// THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
-// (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
-// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file or at
+// https://developers.google.com/open-source/licenses/bsd
 
 #ifndef GOOGLE_PROTOBUF_JSON_INTERNAL_ZERO_COPY_BUFFERED_STREAM_H__
 #define GOOGLE_PROTOBUF_JSON_INTERNAL_ZERO_COPY_BUFFERED_STREAM_H__
 
-#include <algorithm>
-#include <cstdint>
-#include <iostream>
+#include <cstddef>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "absl/log/absl_check.h"
@@ -93,11 +69,11 @@ class MaybeOwnedString {
 
   // Returns the string as a view, regardless of whether it is owned or not.
   absl::string_view AsView() const {
-    if (auto* unowned = absl::get_if<StreamOwned>(&data_)) {
+    if (auto* unowned = std::get_if<StreamOwned>(&data_)) {
       return unowned->AsView();
     }
 
-    return absl::get<std::string>(data_);
+    return std::get<std::string>(data_);
   }
 
   operator absl::string_view() const { return AsView(); }  // NOLINT
@@ -105,12 +81,12 @@ class MaybeOwnedString {
   // Returns a reference to an owned string; if the wrapped string is not
   // owned, this function will perform a copy and make it owned.
   std::string& ToString() {
-    if (auto* unowned = absl::get_if<StreamOwned>(&data_)) {
+    if (auto* unowned = std::get_if<StreamOwned>(&data_)) {
       data_ = std::string(unowned->AsView());
       token_ = BufferingGuard{};
     }
 
-    return absl::get<std::string>(data_);
+    return std::get<std::string>(data_);
   }
 
   template <typename String>
@@ -128,7 +104,7 @@ class MaybeOwnedString {
     size_t start, len;
     absl::string_view AsView() const;
   };
-  absl::variant<std::string, StreamOwned> data_;
+  std::variant<std::string, StreamOwned> data_;
   BufferingGuard token_;
 };
 
@@ -163,7 +139,7 @@ class ZeroCopyBufferedStream {
   // This function will buffer at least one character to verify whether it
   // actually *is* at EOF.
   bool AtEof() {
-    (void)BufferAtLeast(1);
+    (void)BufferAtLeastOne();
     return eof_;
   }
 
@@ -226,6 +202,13 @@ class ZeroCopyBufferedStream {
   //
   // Returns an error if that many bytes could not be RawBuffer.
   absl::StatusOr<BufferingGuard> BufferAtLeast(size_t bytes);
+
+  // Ensures that at least one byte is available to read. The will never
+  // enable buffering if it was not already buffering, as the requisite 1 byte
+  // will never be split across two streaming chunks.
+  //
+  // Returns an error if EOF is hit.
+  absl::Status BufferAtLeastOne();
 
  private:
   friend BufferingGuard;
@@ -310,7 +293,7 @@ absl::StatusOr<MaybeOwnedString> ZeroCopyBufferedStream::TakeWhile(Pred p) {
   size_t start = cursor_;
   BufferingGuard guard(this);
   while (true) {
-    if (!BufferAtLeast(1).ok()) {
+    if (!BufferAtLeastOne().ok()) {
       // We treat EOF as ending the take, rather than being an error.
       break;
     }

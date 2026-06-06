@@ -1,53 +1,25 @@
 // Protocol Buffers - Google's data interchange format
 // Copyright 2008 Google Inc.  All rights reserved.
-// https://developers.google.com/protocol-buffers/
 //
-// Redistribution and use in source and binary forms, with or without
-// modification, are permitted provided that the following conditions are
-// met:
-//
-//     * Redistributions of source code must retain the above copyright
-// notice, this list of conditions and the following disclaimer.
-//     * Redistributions in binary form must reproduce the above
-// copyright notice, this list of conditions and the following disclaimer
-// in the documentation and/or other materials provided with the
-// distribution.
-//     * Neither the name of Google Inc. nor the names of its
-// contributors may be used to endorse or promote products derived from
-// this software without specific prior written permission.
-//
-// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
-// "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
-// LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
-// A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
-// OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
-// SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
-// LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
-// DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
-// THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
-// (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
-// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file or at
+// https://developers.google.com/open-source/licenses/bsd
 
 // Internal JSON tokenization utilities; not public API.
 #ifndef GOOGLE_PROTOBUF_JSON_INTERNAL_LEXER_H__
 #define GOOGLE_PROTOBUF_JSON_INTERNAL_LEXER_H__
 
-#include <array>
-#include <cfloat>
-#include <cmath>
+#include <cstddef>
 #include <cstdint>
-#include <iostream>
-#include <limits>
-#include <ostream>
 #include <string>
 #include <utility>
 
-#include "google/protobuf/descriptor.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
+#include "google/protobuf/descriptor.h"
 #include "google/protobuf/io/zero_copy_stream.h"
 #include "google/protobuf/json/internal/message_path.h"
 #include "google/protobuf/json/internal/zero_copy_buffered_stream.h"
@@ -78,7 +50,7 @@ struct ParseOptions {
   // What those extensions were is explicitly not documented, beyond what exists
   // in the unit tests; we intend to remove this setting eventually. See
   // b/234868512.
-  bool allow_legacy_syntax = false;
+  bool allow_legacy_nonconformant_behavior = false;
 };
 
 // A position in JSON input, for error context.
@@ -228,6 +200,8 @@ class JsonLexer {
     JsonLocation loc = json_loc_;
     auto taken = stream_.Take(len);
     RETURN_IF_ERROR(taken.status());
+    json_loc_.offset += len;
+    json_loc_.col += len;
     return LocationWith<MaybeOwnedString>{*std::move(taken), loc};
   }
 
@@ -236,6 +210,9 @@ class JsonLexer {
     JsonLocation loc = json_loc_;
     auto taken = stream_.TakeWhile(std::move(p));
     RETURN_IF_ERROR(taken.status());
+    size_t len = taken->AsView().size();
+    json_loc_.offset += len;
+    json_loc_.col += len;
     return LocationWith<MaybeOwnedString>{*std::move(taken), loc};
   }
 
@@ -275,6 +252,11 @@ class JsonLexer {
     return absl::OkStatus();
   }
 
+  // Slow path for ParseUtf8. `on_heap` contains the portion of the value
+  // which was already parsed by the fast path before it decided to bail out.
+  absl::StatusOr<LocationWith<MaybeOwnedString>> ParseUtf8Slow(
+      bool is_single_quote, std::string on_heap, JsonLocation loc);
+
   ZeroCopyBufferedStream stream_;
 
   ParseOptions options_;
@@ -301,7 +283,7 @@ absl::Status JsonLexer::VisitArray(F f) {
     has_comma = Peek(",");
   } while (!Peek("]"));
 
-  if (!options_.allow_legacy_syntax && has_comma) {
+  if (!options_.allow_legacy_nonconformant_behavior && has_comma) {
     return Invalid("expected ']'");
   }
 
@@ -332,7 +314,7 @@ absl::Status JsonLexer::VisitObject(F f) {
     absl::StatusOr<LocationWith<MaybeOwnedString>> key;
     if (stream_.PeekChar() == '"' || stream_.PeekChar() == '\'') {
       key = ParseUtf8();
-    } else if (options_.allow_legacy_syntax) {
+    } else if (options_.allow_legacy_nonconformant_behavior) {
       key = ParseBareWord();
     } else {
       return Invalid("expected '\"'");
@@ -345,7 +327,7 @@ absl::Status JsonLexer::VisitObject(F f) {
   } while (!Peek("}"));
   Pop();
 
-  if (!options_.allow_legacy_syntax && has_comma) {
+  if (!options_.allow_legacy_nonconformant_behavior && has_comma) {
     return Invalid("expected '}'");
   }
 

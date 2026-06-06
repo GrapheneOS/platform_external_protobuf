@@ -1,32 +1,9 @@
 // Protocol Buffers - Google's data interchange format
-// Copyright 2008 Google Inc.  All rights reserved.
-// https://developers.google.com/protocol-buffers/
+// Copyright 2024 Google LLC.  All rights reserved.
 //
-// Redistribution and use in source and binary forms, with or without
-// modification, are permitted provided that the following conditions are
-// met:
-//
-//     * Redistributions of source code must retain the above copyright
-// notice, this list of conditions and the following disclaimer.
-//     * Redistributions in binary form must reproduce the above
-// copyright notice, this list of conditions and the following disclaimer
-// in the documentation and/or other materials provided with the
-// distribution.
-//     * Neither the name of Google Inc. nor the names of its
-// contributors may be used to endorse or promote products derived from
-// this software without specific prior written permission.
-//
-// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
-// "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
-// LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
-// A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
-// OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
-// SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
-// LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
-// DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
-// THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
-// (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
-// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file or at
+// https://developers.google.com/open-source/licenses/bsd
 
 // Author: kenton@google.com (Kenton Varda)
 //  Based on original Protocol Buffers design by
@@ -38,8 +15,8 @@
 
 #include <cstddef>
 #include <functional>
+#include <optional>
 #include <string>
-#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -48,30 +25,29 @@
 #include "absl/log/absl_log.h"
 #include "absl/strings/ascii.h"
 #include "absl/strings/escaping.h"
+#include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_split.h"
 #include "absl/strings/string_view.h"
 #include "absl/strings/strip.h"
-#include "absl/types/optional.h"
 #include "absl/types/span.h"
-#include "absl/types/variant.h"
 
 namespace google {
 namespace protobuf {
 namespace io {
 namespace {
 template <typename T>
-absl::optional<T> LookupInFrameStack(
+std::optional<T> LookupInFrameStack(
     absl::string_view var,
-    absl::Span<std::function<absl::optional<T>(absl::string_view)>> frames) {
+    absl::Span<std::function<std::optional<T>(absl::string_view)>> frames) {
   for (size_t i = frames.size(); i >= 1; --i) {
     auto val = frames[i - 1](var);
     if (val.has_value()) {
       return val;
     }
   }
-  return absl::nullopt;
+  return std::nullopt;
 }
 }  // namespace
 
@@ -136,12 +112,33 @@ Printer::Format Printer::TokenizeFormat(absl::string_view format_string,
     // a while loop, not a do/while loop.
 
     absl::string_view orig = format_string;
+    absl::string_view first_pp_directive;
     while (absl::ConsumePrefix(&format_string, "\n")) {
+      // clang-format will think a # at the beginning of the line in a raw
+      // string is a preprocessor directive and put it at the start of the line,
+      // which throws off indent calculation. Skip past those to find code that
+      // is indented more realistically.
+      if (absl::StartsWith(format_string, "#")) {
+        // We don't want to drop the first #... lines. We just want to skip
+        // through here. Remember to allow resetting later.
+        if (first_pp_directive.empty()) {
+          first_pp_directive = format_string;
+        }
+        size_t next_newline_index = format_string.find('\n');
+        if (next_newline_index != absl::string_view::npos) {
+          format_string = format_string.substr(next_newline_index);
+          continue;
+        }
+      }
       raw_string_indent = 0;
       format.is_raw_string = true;
       while (absl::ConsumePrefix(&format_string, " ")) {
         ++raw_string_indent;
       }
+    }
+    // Reset if we skipped through some #... lines, so that we don't drop them.
+    if (!first_pp_directive.empty()) {
+      format_string = first_pp_directive;
     }
 
     // If we consume the entire string, this probably wasn't a raw string and
@@ -150,6 +147,12 @@ Printer::Format Printer::TokenizeFormat(absl::string_view format_string,
       format_string = orig;
       format.is_raw_string = false;
       raw_string_indent = 0;
+    }
+
+    // This means we have a preprocessor directive and we should not have eaten
+    // the newline.
+    if (!at_start_of_line_ && absl::StartsWith(format_string, "#")) {
+      format_string = orig;
     }
   }
 
@@ -174,7 +177,15 @@ Printer::Format Printer::TokenizeFormat(absl::string_view format_string,
   for (absl::string_view line_text : absl::StrSplit(format_string, '\n')) {
     if (format.is_raw_string) {
       size_t comment_index = line_text.find(options_.ignored_comment_start);
-      line_text = line_text.substr(0, comment_index);
+      if (comment_index != absl::string_view::npos) {
+        line_text = line_text.substr(0, comment_index);
+        if (absl::StripLeadingAsciiWhitespace(line_text).empty()) {
+          // If the first line is part of an ignored comment, consider that a
+          // first line as well.
+          is_first = false;
+          continue;
+        }
+      }
     }
 
     size_t line_indent = 0;
@@ -272,6 +283,8 @@ Printer::Format Printer::TokenizeFormat(absl::string_view format_string,
 
 constexpr absl::string_view Printer::kProtocCodegenTrace;
 
+Printer::Printer(ZeroCopyOutputStream* output) : Printer(output, Options{}) {}
+
 Printer::Printer(ZeroCopyOutputStream* output, Options options)
     : sink_(output), options_(options) {
   if (!options_.enable_codegen_trace.has_value()) {
@@ -283,6 +296,10 @@ Printer::Printer(ZeroCopyOutputStream* output, Options options)
     options_.enable_codegen_trace = kEnableCodegenTrace;
   }
 }
+
+Printer::Printer(ZeroCopyOutputStream* output, char variable_delimiter,
+                 AnnotationCollector* annotation_collector)
+    : Printer(output, Options{variable_delimiter, annotation_collector}) {}
 
 absl::string_view Printer::LookupVar(absl::string_view var) {
   auto result = LookupInFrameStack(var, absl::MakeSpan(var_lookups_));
@@ -314,11 +331,17 @@ bool Printer::Validate(bool cond, Printer::PrintOptions opts,
 
 // This function is outlined to isolate the use of
 // ABSL_CHECK into the .cc file.
-void Printer::Outdent() {
+void Printer::Outdent(const SourceLocation loc) {
   PrintOptions opts;
   opts.checks_are_debug_only = true;
+
+  // Fills in the file name and line number if they are valid.
+  const std::string source_location_str =
+      loc.line() == 0 ? ""
+                      : absl::StrCat(": ", loc.file_name(), ":", loc.line());
   if (!Validate(indent_ >= options_.spaces_per_indent, opts,
-                "Outdent() without matching Indent()")) {
+                absl::StrCat("Outdent() without matching Indent()",
+                             source_location_str))) {
     return;
   }
   indent_ -= options_.spaces_per_indent;
@@ -335,13 +358,13 @@ void Printer::Emit(absl::Span<const Sub> vars, absl::string_view format,
   PrintImpl(format, {}, opts);
 }
 
-absl::optional<std::pair<size_t, size_t>> Printer::GetSubstitutionRange(
+std::optional<std::pair<size_t, size_t>> Printer::GetSubstitutionRange(
     absl::string_view varname, PrintOptions opts) {
   auto it = substitutions_.find(varname);
   if (!Validate(it != substitutions_.end(), opts, [varname] {
         return absl::StrCat("undefined variable in annotation: ", varname);
       })) {
-    return absl::nullopt;
+    return std::nullopt;
   }
 
   std::pair<size_t, size_t> range = it->second;
@@ -350,7 +373,7 @@ absl::optional<std::pair<size_t, size_t>> Printer::GetSubstitutionRange(
             "variable used for annotation used multiple times: %s (%d..%d)",
             varname, range.first, range.second);
       })) {
-    return absl::nullopt;
+    return std::nullopt;
   }
 
   return range;
@@ -359,7 +382,8 @@ absl::optional<std::pair<size_t, size_t>> Printer::GetSubstitutionRange(
 void Printer::Annotate(absl::string_view begin_varname,
                        absl::string_view end_varname,
                        absl::string_view file_path,
-                       const std::vector<int>& path) {
+                       const std::vector<int>& path,
+                       std::optional<AnnotationCollector::Semantic> semantic) {
   if (options_.annotation_collector == nullptr) {
     return;
   }
@@ -376,8 +400,8 @@ void Printer::Annotate(absl::string_view begin_varname,
                      << " to " << end_varname;
     return;
   }
-  options_.annotation_collector->AddAnnotation(begin->first, end->second,
-                                               std::string(file_path), path);
+  options_.annotation_collector->AddAnnotation(
+      begin->first, end->second, std::string(file_path), path, semantic);
 }
 
 void Printer::WriteRaw(const char* data, size_t size) {
@@ -405,7 +429,38 @@ void Printer::WriteRaw(const char* data, size_t size) {
   // the current line.
   line_start_variables_.clear();
 
-  sink_.Append(data, size);
+  if (paren_depth_to_omit_.empty()) {
+    sink_.Append(data, size);
+  } else {
+    for (size_t i = 0; i < size; ++i) {
+      char c = data[i];
+      switch (c) {
+        case '(':
+          paren_depth_++;
+          if (!paren_depth_to_omit_.empty() &&
+              paren_depth_to_omit_.back() == paren_depth_) {
+            break;
+          }
+
+          sink_.Append(&c, 1);
+          break;
+        case ')':
+          if (!paren_depth_to_omit_.empty() &&
+              paren_depth_to_omit_.back() == paren_depth_) {
+            paren_depth_to_omit_.pop_back();
+            paren_depth_--;
+            break;
+          }
+
+          paren_depth_--;
+          sink_.Append(&c, 1);
+          break;
+        default:
+          sink_.Append(&c, 1);
+          break;
+      }
+    }
+  }
   failed_ |= sink_.failed();
 }
 
@@ -420,7 +475,7 @@ void Printer::IndentIfAtStart() {
   at_start_of_line_ = false;
 }
 
-void Printer::PrintCodegenTrace(absl::optional<SourceLocation> loc) {
+void Printer::PrintCodegenTrace(std::optional<SourceLocation> loc) {
   if (!options_.enable_codegen_trace.value_or(false) || !loc.has_value()) {
     return;
   }
@@ -528,6 +583,9 @@ void Printer::PrintImpl(absl::string_view format,
       // If we get this far, we can conclude the chunk is a substitution
       // variable; we rename the `chunk` variable to make this clear below.
       absl::string_view var = chunk.text;
+      if (substitution_listener_ != nullptr) {
+        substitution_listener_(var, opts.loc.value_or(SourceLocation()));
+      }
       if (opts.use_curly_brace_substitutions &&
           absl::ConsumePrefix(&var, "{")) {
         if (!Validate(var.size() == 1u, opts,
@@ -618,7 +676,7 @@ void Printer::PrintImpl(absl::string_view format,
             continue;
           }
 
-          absl::optional<AnnotationRecord> record =
+          std::optional<AnnotationRecord> record =
               LookupInFrameStack(var, absl::MakeSpan(annotation_lookups_));
 
           if (!Validate(record.has_value(), opts, [var] {
@@ -638,8 +696,8 @@ void Printer::PrintImpl(absl::string_view format,
         continue;
       }
 
-      absl::optional<ValueView> sub;
-      absl::optional<AnnotationRecord> same_name_record;
+      std::optional<ValueView> sub;
+      std::optional<AnnotationRecord> same_name_record;
       if (opts.allow_digit_substitutions && absl::ascii_isdigit(var[0])) {
         if (!Validate(var.size() == 1u, opts,
                       "expected single-digit variable")) {
@@ -701,6 +759,10 @@ void Printer::PrintImpl(absl::string_view format,
         ABSL_CHECK((*fnc)())
             << "recursive call encountered while evaluating \"" << var << "\"";
         range_end = sink_.bytes_written();
+      }
+
+      if (range_start == range_end && sub->consume_parens_if_empty) {
+        paren_depth_to_omit_.push_back(paren_depth_ + 1);
       }
 
       // If we just evaluated a value which specifies end-of-line consume-after
