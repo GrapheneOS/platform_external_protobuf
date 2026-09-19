@@ -2047,9 +2047,6 @@ rust_library {
 
 rust_ffi_static {
     name: "libprotobuf_cpp_alloc_ffi",
-    apex_available: [
-        "com.android.bettertogether",
-    ],
     min_sdk_version: "apex_inherit",
     crate_name: "protobuf_cpp_alloc",
     srcs: ["rust/cpp_kernel/rust_alloc_for_cpp_api.rs"],
@@ -2061,9 +2058,6 @@ rust_ffi_static {
 
 cc_library_static {
     name: "libprotobuf_cpp_api",
-    apex_available: [
-        "com.android.bettertogether",
-    ],
     min_sdk_version: "apex_inherit",
     visibility: ["//visibility:public"],
     srcs: [
